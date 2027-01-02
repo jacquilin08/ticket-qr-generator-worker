@@ -398,6 +398,32 @@ export class InMemoryMetadataRepository implements MetadataRepository {
       .slice(0, limit);
   }
 
+  async claimPendingOutboxEvents(
+    nowIso: string,
+    claimUntilIso: string,
+    limit: number,
+  ): Promise<readonly OutboxEventRecord[]> {
+    // Select and mark without awaiting, which mirrors the atomic SQL claim.
+    const nowMs = Date.parse(nowIso);
+    const due = Array.from(this.outboxEvents.values())
+      .filter(
+        (e) =>
+          e.status === 'PENDING' &&
+          (e.nextAttemptAt === null || Date.parse(e.nextAttemptAt) <= nowMs),
+      )
+      .slice(0, limit);
+    for (const event of due) {
+      this.outboxEvents.set(event.id, { ...event, nextAttemptAt: claimUntilIso });
+    }
+    return due;
+  }
+
+  async isStorageKeyReferenced(bucket: string, key: string): Promise<boolean> {
+    return Array.from(this.qrAssets.values()).some(
+      (a) => a.storageBucket === bucket && a.storageKey === key,
+    );
+  }
+
   async markOutboxPublished(eventId: string, publishedAt: string): Promise<void> {
     const existing = this.outboxEvents.get(eventId);
     if (!existing) {

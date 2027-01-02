@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type {
   AuditLogRecord,
@@ -100,6 +101,23 @@ function mapAsset(row: Record<string, unknown>): QrAssetRecord {
     verifiedAt: toIso(row['verified_at'] as Date | string | null),
     deletedAt: toIso(row['deleted_at'] as Date | string | null),
     createdAt: toIso(row['created_at'] as Date | string) ?? '',
+  };
+}
+
+function mapOutbox(r: Record<string, unknown>): OutboxEventRecord {
+  return {
+    id: String(r['id']),
+    ticketId: (r['ticket_id'] as string | null) ?? null,
+    jobId: String(r['job_id']),
+    eventType: String(r['event_type']),
+    correlationId: String(r['correlation_id']),
+    payloadJson: r['payload_json'] as Readonly<Record<string, unknown>>,
+    status: r['status'] as OutboxEventRecord['status'],
+    publishAttempts: Number(r['publish_attempts']),
+    nextAttemptAt: toIso(r['next_attempt_at'] as Date | string | null),
+    publishedAt: toIso(r['published_at'] as Date | string | null),
+    lastErrorMessage: (r['last_error_message'] as string | null) ?? null,
+    createdAt: toIso(r['created_at'] as Date | string) ?? '',
   };
 }
 
@@ -209,33 +227,34 @@ export class PostgresMetadataRepository implements MetadataRepository {
       >
     >,
   ): Promise<GenerationJobRecord> {
+    // Write only the fields present in the patch; an explicit null clears a column.
+    const columns = {
+      status: 'status',
+      attemptCount: 'attempt_count',
+      nextRetryAt: 'next_retry_at',
+      leaseOwner: 'lease_owner',
+      leaseExpiresAt: 'lease_expires_at',
+      lastErrorCode: 'last_error_code',
+      lastErrorMessage: 'last_error_message',
+      completedAt: 'completed_at',
+      ticketId: 'ticket_id',
+      updatedAt: 'updated_at',
+    } as const;
+    const values: unknown[] = [jobId];
+    const assignments: string[] = [];
+    for (const [field, column] of Object.entries(columns)) {
+      const value = patch[field as keyof typeof columns];
+      if (value !== undefined) {
+        values.push(value);
+        assignments.push(`${column} = $${values.length}`);
+      }
+    }
+    if (patch.updatedAt === undefined) {
+      assignments.push('updated_at = NOW()');
+    }
     const res = await this.pool.query(
-      `UPDATE qr_generation_jobs
-       SET status = COALESCE($2, status),
-           attempt_count = COALESCE($3, attempt_count),
-           next_retry_at = $4,
-           lease_owner = $5,
-           lease_expires_at = $6,
-           last_error_code = $7,
-           last_error_message = $8,
-           completed_at = COALESCE($9, completed_at),
-           ticket_id = COALESCE($10, ticket_id),
-           updated_at = COALESCE($11, NOW())
-       WHERE id = $1
-       RETURNING *`,
-      [
-        jobId,
-        patch.status ?? null,
-        patch.attemptCount ?? null,
-        patch.nextRetryAt ?? null,
-        patch.leaseOwner ?? null,
-        patch.leaseExpiresAt ?? null,
-        patch.lastErrorCode ?? null,
-        patch.lastErrorMessage ?? null,
-        patch.completedAt ?? null,
-        patch.ticketId ?? null,
-        patch.updatedAt ?? null,
-      ],
+      `UPDATE qr_generation_jobs SET ${assignments.join(', ')} WHERE id = $1 RETURNING *`,
+      values,
     );
     if (!res.rows[0]) {
       throw new Error(`Job not found: ${jobId}`);
@@ -268,7 +287,12 @@ export class PostgresMetadataRepository implements MetadataRepository {
       `INSERT INTO job_attempt_logs (
         id, job_id, attempt_number, worker_id, outcome, error_code,
         error_detail, is_retryable, started_at, finished_at, duration_ms
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+      ) VALUES (
+        $1, $2,
+        GREATEST($3::int, COALESCE(
+          (SELECT MAX(attempt_number) + 1 FROM job_attempt_logs WHERE job_id = $2::uuid), 1)),
+        $4,$5,$6,$7,$8,$9,$10,$11
+      )`,
       [
         attempt.id,
         attempt.jobId,
@@ -407,7 +431,10 @@ export class PostgresMetadataRepository implements MetadataRepository {
           id, ticket_id, ticket_version, generated_by_job_id, signing_key_id,
           payload_hash_sha256, payload_byte_length, human_readable_code, accessible_label,
           error_correction_level, quiet_zone_modules, status, expires_at, created_at, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'ACTIVE',$12,$13,$13)
+        ) VALUES (
+          $1,$2,$3,$4,(SELECT id FROM signing_keys WHERE key_id = $5),
+          $6,$7,$8,$9,$10,$11,'ACTIVE',$12,$13,$13
+        )
         RETURNING *`,
         [
           input.qrVersion.id,
@@ -469,7 +496,10 @@ export class PostgresMetadataRepository implements MetadataRepository {
       return {
         ticket,
         previousActiveVersion,
-        qrVersion: mapQrVersion(qrRes.rows[0] as Record<string, unknown>),
+        qrVersion: {
+          ...mapQrVersion(qrRes.rows[0] as Record<string, unknown>),
+          signingKeyId: input.qrVersion.signingKeyId,
+        },
       };
     });
   }
@@ -648,23 +678,55 @@ export class PostgresMetadataRepository implements MetadataRepository {
        LIMIT $2`,
       [nowIso, limit],
     );
-    return res.rows.map((row) => {
-      const r = row as Record<string, unknown>;
-      return {
-        id: String(r['id']),
-        ticketId: (r['ticket_id'] as string | null) ?? null,
-        jobId: String(r['job_id']),
-        eventType: String(r['event_type']),
-        correlationId: String(r['correlation_id']),
-        payloadJson: r['payload_json'] as Readonly<Record<string, unknown>>,
-        status: r['status'] as OutboxEventRecord['status'],
-        publishAttempts: Number(r['publish_attempts']),
-        nextAttemptAt: toIso(r['next_attempt_at'] as Date | string | null),
-        publishedAt: toIso(r['published_at'] as Date | string | null),
-        lastErrorMessage: (r['last_error_message'] as string | null) ?? null,
-        createdAt: toIso(r['created_at'] as Date | string) ?? '',
-      };
-    });
+    return res.rows.map((row) => mapOutbox(row as Record<string, unknown>));
+  }
+
+  async claimPendingOutboxEvents(
+    nowIso: string,
+    claimUntilIso: string,
+    limit: number,
+  ): Promise<readonly OutboxEventRecord[]> {
+    const res = await this.pool.query(
+      `UPDATE outbox_events SET next_attempt_at = $2
+       WHERE id IN (
+         SELECT id FROM outbox_events
+         WHERE status = 'PENDING' AND (next_attempt_at IS NULL OR next_attempt_at <= $1)
+         ORDER BY created_at ASC
+         LIMIT $3
+         FOR UPDATE SKIP LOCKED
+       )
+       RETURNING *`,
+      [nowIso, claimUntilIso, limit],
+    );
+    return res.rows
+      .map((row) => mapOutbox(row as Record<string, unknown>))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  async isStorageKeyReferenced(bucket: string, key: string): Promise<boolean> {
+    const res = await this.pool.query(
+      'SELECT 1 FROM qr_assets WHERE storage_bucket = $1 AND storage_key = $2 LIMIT 1',
+      [bucket, key],
+    );
+    return res.rows.length > 0;
+  }
+
+  /** Registers the active key so QR versions can reference it; rejects a changed key. */
+  async ensureSigningKey(keyId: string, fingerprint: string): Promise<void> {
+    const ref = `local-file:sha256:${fingerprint}`;
+    await this.pool.query(
+      `INSERT INTO signing_keys
+         (id, key_id, algorithm, kms_key_ref, status, valid_from, created_at, updated_at)
+       VALUES ($1, $2, 'Ed25519', $3, 'ACTIVE', NOW(), NOW(), NOW())
+       ON CONFLICT (key_id) DO NOTHING`,
+      [randomUUID(), keyId, ref],
+    );
+    const res = await this.pool.query('SELECT kms_key_ref FROM signing_keys WHERE key_id = $1', [
+      keyId,
+    ]);
+    if ((res.rows[0] as Record<string, unknown> | undefined)?.['kms_key_ref'] !== ref) {
+      throw new Error(`Signing key ${keyId} does not match the registered key. Use a new key id.`);
+    }
   }
 
   async markOutboxPublished(eventId: string, publishedAt: string): Promise<void> {

@@ -39,6 +39,8 @@ export interface GenerateQrDependencies {
   readonly ids: IdGenerator;
   readonly clock: Clock;
   readonly storageBucket: string;
+  /** Reports an object that may be left in storage without a database row. */
+  readonly onOrphanedAsset?: (bucket: string, key: string) => void;
 }
 
 export type GenerateQrResult =
@@ -51,6 +53,34 @@ export class GenerateQrUseCase {
   async execute(
     job: GenerationJobRecord,
     event: TicketQRRequestedEvent,
+  ): Promise<GenerateQrResult> {
+    const uploadedKeys: string[] = [];
+    try {
+      return await this.generate(job, event, uploadedKeys);
+    } catch (error) {
+      await this.removeUnreferencedAssets(uploadedKeys);
+      throw error;
+    }
+  }
+
+  private async removeUnreferencedAssets(keys: readonly string[]): Promise<void> {
+    const bucket = this.deps.storageBucket;
+    for (const key of keys) {
+      try {
+        if (!(await this.deps.repository.isStorageKeyReferenced(bucket, key))) {
+          await this.deps.storage.deleteAsset(bucket, key);
+        }
+      } catch {
+        // When in doubt keep the object: a stray file is safer than a broken ticket.
+        this.deps.onOrphanedAsset?.(bucket, key);
+      }
+    }
+  }
+
+  private async generate(
+    job: GenerationJobRecord,
+    event: TicketQRRequestedEvent,
+    uploadedKeys: string[],
   ): Promise<GenerateQrResult> {
     if (event.payload.requestType === 'INVALIDATE') {
       throw new UseCaseError('SCHEMA_VALIDATION_FAILED', 'Expected GENERATE or REGENERATE');
@@ -135,6 +165,7 @@ export class GenerateQrUseCase {
       const ext = format.toLowerCase();
       const storageKey = `${event.tenantId}/${eventSegment}/${payload.externalTicketId}/v${payload.ticketVersion}/${shortHash}.${ext}`;
 
+      uploadedKeys.push(storageKey);
       try {
         await this.deps.storage.uploadAsset({
           bucket: this.deps.storageBucket,

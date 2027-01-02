@@ -17,3 +17,7 @@ Thumbs.db
 # IDE settings
 .vscode/
 .idea/
+
+# Local signing keys
+.keys/
+*.pem

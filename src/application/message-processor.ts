@@ -194,58 +194,14 @@ export class MessageProcessor {
 
     const startedAtMs = this.deps.clock.now().getTime();
 
+    // Only the use case is guarded. A failure while recording a committed result must not
+    // flip the job back to a failed state; the redelivery is then skipped as a duplicate.
+    let useCaseResult;
     try {
-      const useCaseResult =
+      useCaseResult =
         event.payload.requestType === 'INVALIDATE'
           ? await this.deps.invalidateQr.execute(claimed, event)
           : await this.deps.generateQr.execute(claimed, event);
-
-      const finishedAtIso = this.deps.clock.now().toISOString();
-      const durationMs = Math.max(0, Date.parse(finishedAtIso) - startedAtMs);
-
-      if (useCaseResult.status === 'SKIPPED') {
-        await this.deps.repository.updateJobStatus(claimed.id, {
-          status: 'SKIPPED',
-          leaseOwner: null,
-          leaseExpiresAt: null,
-          nextRetryAt: null,
-          lastErrorCode: useCaseResult.code,
-          lastErrorMessage: formatSafeErrorMessage(useCaseResult.code),
-          completedAt: finishedAtIso,
-          updatedAt: finishedAtIso,
-        });
-        await this.deps.repository.recordAttempt({
-          id: this.deps.ids.nextUuid(),
-          jobId: claimed.id,
-          attemptNumber: claimed.attemptCount,
-          workerId: this.deps.workerId,
-          outcome: 'SKIPPED',
-          errorCode: useCaseResult.code,
-          errorDetail: formatSafeErrorMessage(useCaseResult.code),
-          isRetryable: false,
-          startedAt: nowIso,
-          finishedAt: finishedAtIso,
-          durationMs,
-        });
-        await this.deps.broker.ack(messageId);
-        return { outcome: 'SKIPPED', code: useCaseResult.code, jobId: claimed.id };
-      }
-
-      await this.deps.repository.recordAttempt({
-        id: this.deps.ids.nextUuid(),
-        jobId: claimed.id,
-        attemptNumber: claimed.attemptCount,
-        workerId: this.deps.workerId,
-        outcome: 'SUCCESS',
-        errorCode: null,
-        errorDetail: null,
-        isRetryable: null,
-        startedAt: nowIso,
-        finishedAt: finishedAtIso,
-        durationMs,
-      });
-      await this.deps.broker.ack(messageId);
-      return { outcome: 'COMPLETED', jobId: claimed.id };
     } catch (error) {
       const finishedAtIso = this.deps.clock.now().toISOString();
       const durationMs = Math.max(0, Date.parse(finishedAtIso) - startedAtMs);
@@ -316,6 +272,53 @@ export class MessageProcessor {
       await this.deps.broker.nack(messageId, retryDecision.delayMs);
       return { outcome: 'RETRY_SCHEDULED', code: errorCode, delayMs: retryDecision.delayMs };
     }
+
+    const finishedAtIso = this.deps.clock.now().toISOString();
+    const durationMs = Math.max(0, Date.parse(finishedAtIso) - startedAtMs);
+
+    if (useCaseResult.status === 'SKIPPED') {
+      await this.deps.repository.updateJobStatus(claimed.id, {
+        status: 'SKIPPED',
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        nextRetryAt: null,
+        lastErrorCode: useCaseResult.code,
+        lastErrorMessage: formatSafeErrorMessage(useCaseResult.code),
+        completedAt: finishedAtIso,
+        updatedAt: finishedAtIso,
+      });
+      await this.deps.repository.recordAttempt({
+        id: this.deps.ids.nextUuid(),
+        jobId: claimed.id,
+        attemptNumber: claimed.attemptCount,
+        workerId: this.deps.workerId,
+        outcome: 'SKIPPED',
+        errorCode: useCaseResult.code,
+        errorDetail: formatSafeErrorMessage(useCaseResult.code),
+        isRetryable: false,
+        startedAt: nowIso,
+        finishedAt: finishedAtIso,
+        durationMs,
+      });
+      await this.deps.broker.ack(messageId);
+      return { outcome: 'SKIPPED', code: useCaseResult.code, jobId: claimed.id };
+    }
+
+    await this.deps.repository.recordAttempt({
+      id: this.deps.ids.nextUuid(),
+      jobId: claimed.id,
+      attemptNumber: claimed.attemptCount,
+      workerId: this.deps.workerId,
+      outcome: 'SUCCESS',
+      errorCode: null,
+      errorDetail: null,
+      isRetryable: null,
+      startedAt: nowIso,
+      finishedAt: finishedAtIso,
+      durationMs,
+    });
+    await this.deps.broker.ack(messageId);
+    return { outcome: 'COMPLETED', jobId: claimed.id };
   }
 
   private async enqueueFailureOutbox(input: {

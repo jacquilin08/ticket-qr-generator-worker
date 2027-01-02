@@ -219,6 +219,17 @@ export interface MetadataRepository {
 
   enqueueOutboxEvent(event: OutboxEventRecord): Promise<void>;
   listPendingOutboxEvents(nowIso: string, limit: number): Promise<readonly OutboxEventRecord[]>;
+  /**
+   * Atomically reserves due events until `claimUntilIso`, so that concurrent relays never
+   * pick up the same row. Unfinished claims become due again after that time.
+   */
+  claimPendingOutboxEvents(
+    nowIso: string,
+    claimUntilIso: string,
+    limit: number,
+  ): Promise<readonly OutboxEventRecord[]>;
+  /** True when a stored asset row already points at this object. */
+  isStorageKeyReferenced(bucket: string, key: string): Promise<boolean>;
   markOutboxPublished(eventId: string, publishedAt: string): Promise<void>;
   markOutboxFailed(
     eventId: string,

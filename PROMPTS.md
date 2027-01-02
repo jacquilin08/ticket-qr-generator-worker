@@ -795,3 +795,21 @@ Report:
 
 Stop after Phase 5. Do not claim production readiness without production infrastructure validation.
 ```
+
+## Phase 6: Runtime bootstrap and reliability fixes
+
+**Request (summarised):** continue the existing project; implement `src/main.ts` with validated
+configuration, persistent Ed25519 keys, message processing, outbox relay, monitoring server and
+graceful shutdown; fix retry delays, outbox concurrency, database updates and orphaned assets;
+add tests, README and this log.
+
+**Delivered:** runtime bootstrap, local setup and smoke-test scripts, and fixes for ignored retry
+delays, unconfirmed publishes, duplicate outbox publishing, the signing key type mismatch,
+partial job updates, attempt numbering after replay, committed jobs being marked failed, and
+orphaned uploads.
+
+**Verification at delivery:** TypeScript, ESLint and build passed; 104 unit and contract tests
+passed using a Node test-runner stand-in for Vitest. Integration tests, live infrastructure and
+`npm audit` were not run.
+
+Follow-up on 2027-01-02: 108 tests passed with real Vitest, including integration tests, and a live smoke test completed.

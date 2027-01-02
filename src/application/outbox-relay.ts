@@ -15,13 +15,19 @@ export interface RelayBatchResult {
   readonly failed: number;
 }
 
+const OUTBOX_CLAIM_MS = 60_000;
+
 export class OutboxRelay {
   constructor(private readonly deps: OutboxRelayDependencies) {}
 
   async relayBatch(limit = 50): Promise<RelayBatchResult> {
     const now = this.deps.clock.now();
     const nowIso = now.toISOString();
-    const pending = await this.deps.repository.listPendingOutboxEvents(nowIso, limit);
+    const pending = await this.deps.repository.claimPendingOutboxEvents(
+      nowIso,
+      new Date(now.getTime() + OUTBOX_CLAIM_MS).toISOString(),
+      limit,
+    );
 
     let published = 0;
     let failed = 0;

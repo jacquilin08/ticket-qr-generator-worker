@@ -1,8 +1,16 @@
+import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Pool } from 'pg';
 import { GenericContainer, type StartedTestContainer } from 'testcontainers';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { QrCodeRenderer } from '../../src/adapters/qr/qrcode-renderer.js';
+import { NodeCryptoSigner } from '../../src/adapters/signing/node-crypto-signer.js';
+import { GenerateQrUseCase } from '../../src/application/generate-qr.usecase.js';
+import { InvalidateQrUseCase } from '../../src/application/invalidate-qr.usecase.js';
+import { MessageProcessor } from '../../src/application/message-processor.js';
+import { FakeMessageBroker } from '../fakes/fake-message-broker.js';
+import { FakeObjectStorage } from '../fakes/fake-object-storage.js';
 import { PostgresMetadataRepository } from '../../src/adapters/db/postgres-metadata-repository.js';
 import { isDockerAvailable } from './docker-available.js';
 
@@ -104,5 +112,87 @@ describe.skipIf(!hasDocker)('PostgresMetadataRepository (Testcontainers integrat
       nowIso,
     );
     expect(secondClaim).toBeNull();
+  });
+
+  it('stores a QR version for a named signing key and claims its outbox event once', async () => {
+    const nowIso = '2026-12-30T12:00:00.000Z';
+    const clock = { now: () => new Date(nowIso) };
+    const ids = { nextUuid: () => randomUUID() };
+    const key = generateKeyPairSync('ed25519').privateKey;
+    await repo.ensureSigningKey('kid_it_1', 'fingerprint-1');
+    await expect(repo.ensureSigningKey('kid_it_1', 'fingerprint-2')).rejects.toThrow();
+
+    const generate = new GenerateQrUseCase({
+      repository: repo,
+      storage: new FakeObjectStorage(),
+      signer: new NodeCryptoSigner({
+        activeKeyId: 'kid_it_1',
+        activePrivateKeyPem: String(key.export({ type: 'pkcs8', format: 'pem' })),
+        publicKeys: new Map(),
+      }),
+      renderer: new QrCodeRenderer(),
+      ids,
+      clock,
+      storageBucket: 'qr-test-bucket',
+    });
+    const processor = new MessageProcessor({
+      repository: repo,
+      broker: new FakeMessageBroker(),
+      generateQr: generate,
+      invalidateQr: new InvalidateQrUseCase({
+        repository: repo,
+        storage: new FakeObjectStorage(),
+        ids,
+        clock,
+        storageBucket: 'qr-test-bucket',
+      }),
+      ids,
+      clock,
+      workerId: 'worker-it',
+      maxAttempts: 3,
+      leaseDurationMs: 30_000,
+    });
+    const result = await processor.processMessage(
+      'm1',
+      JSON.stringify({
+        eventId: 'evt-it-1',
+        eventType: 'TicketQRRequested',
+        schemaVersion: '1.0',
+        correlationId: 'corr-it-1',
+        occurredAt: nowIso,
+        tenantId: 'acme',
+        payload: { requestType: 'GENERATE', externalTicketId: 'TKT-IT', ticketVersion: 1 },
+      }),
+    );
+    expect(result.outcome).toBe('COMPLETED');
+    const job = await repo.findJobByEventId('evt-it-1');
+    expect(job?.status).toBe('COMPLETED');
+
+    const until = '2026-12-30T12:01:00.000Z';
+    const [first, second] = await Promise.all([
+      repo.claimPendingOutboxEvents(nowIso, until, 10),
+      repo.claimPendingOutboxEvents(nowIso, until, 10),
+    ]);
+    expect(first.length + second.length).toBe(1);
+
+    const jobId = job?.id ?? '';
+    const updated = await repo.updateJobStatus(jobId, { status: 'DLQ' });
+    expect(updated.completedAt).toBe(nowIso);
+
+    // A replayed job restarts at attempt 1; the log must still accept it.
+    await repo.recordAttempt({
+      id: randomUUID(),
+      jobId,
+      attemptNumber: 1,
+      workerId: 'worker-it',
+      outcome: 'SUCCESS',
+      errorCode: null,
+      errorDetail: null,
+      isRetryable: null,
+      startedAt: nowIso,
+      finishedAt: nowIso,
+      durationMs: 1,
+    });
+    expect(await repo.listAttemptsByJobId(jobId)).toHaveLength(2);
   });
 });
